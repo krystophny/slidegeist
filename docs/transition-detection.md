@@ -1,109 +1,102 @@
 # Transition detection
 
-Slidegeist detects slide changes from the video itself. It never chooses a
-target slide count, assumes a fixed cadence, or stops after an expected number
-of slides. The legacy `--scene-threshold` option is retained as a bounded
-sensitivity bias only.
+Slidegeist finds slide changes from the video alone. It never chooses a
+target slide count, assumes a cadence, or stops after an expected number of
+slides. `--scene-threshold` only biases sensitivity around the neutral 0.025.
 
-## Evidence review
+## Sources
 
-The design is a dependency-light synthesis of primary work and maintained
-official implementations:
+- Wang et al., SSIM: structural rather than raw-pixel comparison,
+  <https://doi.org/10.1109/TIP.2003.819861>.
+- SliTraNet: slide transitions differ from generic shot boundaries,
+  <https://arxiv.org/abs/2202.03540>.
+- TransNet V2: temporal evidence for shot boundaries; its trained model is
+  deliberately not a runtime requirement, <https://arxiv.org/abs/2008.04838>.
+- PySceneDetect `ContentDetector`: HSV and edge differences with an adaptive
+  rather than global threshold, and presentation timestamps instead of
+  average-frame-rate arithmetic for variable-frame-rate video,
+  <https://github.com/Breakthrough/PySceneDetect>.
+- Adams and MacKay: cadence-free change-point inference,
+  <https://arxiv.org/abs/0710.3742>.
 
-- Wang et al.'s SSIM paper motivates structural rather than raw-pixel
-  comparison: <https://doi.org/10.1109/TIP.2003.819861>.
-- SliTraNet is lecture-specific and explicitly treats slide transition
-  detection as distinct from generic shot detection:
-  <https://arxiv.org/abs/2202.03540> and
-  <https://github.com/asindel/SliTraNet>.
-- TransNet V2 demonstrates the value of temporal evidence for generic shot
-  boundaries, but its trained model and benchmark domain are deliberately not
-  made runtime requirements here:
-  <https://arxiv.org/abs/2008.04838> and
-  <https://github.com/soCzech/TransNetV2>.
-- PySceneDetect's maintained `ContentDetector` combines HSV and optional edge
-  differences and its adaptive detector is preferred over a single global
-  threshold:
-  <https://github.com/Breakthrough/PySceneDetect/blob/main/scenedetect/detectors/content_detector.py>.
-- PySceneDetect's current 0.7.1 implementation and 0.7 migration guide confirm
-  that PTS-backed source timestamps, not average-frame-rate arithmetic, are
-  required for correct VFR boundaries:
-  <https://github.com/Breakthrough/PySceneDetect> and
-  <https://www.scenedetect.com/docs/latest/api/migration_guide.html>.
-- Adams and MacKay provide the probabilistic foundation for cadence-free
-  change-point inference: <https://arxiv.org/abs/0710.3742>.
+## Evidence
 
-The lightweight ensemble uses local SSIM dissimilarity, perceptual-hash
-distance, HSV-histogram distance, edge change, changed-tile coverage, and mean
-luminance change. Robust median/MAD baselines adapt each channel to the video
-and deliberately avoid an upper-percentile
-term: in a transition-rich clip, real changes must not raise their own
-threshold. A transition requires global colour or spatial support plus either
-two structural channels or one structural channel backed by a strong ensemble
-score. This rejects localized presenter motion and brightness-only flashes
-better than a pixel threshold while retaining colour-dominant slide changes.
-Local peak selection merges multiple samples from one transition; the
-minimum-segment setting is only a duplicate-suppression window.
-A final peak is retained only when at least one later sample supports the
-minimum stable-scene window (allowing for sampling resolution). This rejects
-recording-end fades and flashes that cannot represent a usable slide; it does
-not impose a cadence or cap transitions elsewhere in the video.
+ffmpeg selects one frame every Δt on the source presentation-time grid,
+starting at `--start-offset`, scales it to at most 480 px width and pipes it
+as BGR24. Δt is the multiple of the frame period closest to 0.5 s (0.48 s at
+25 fps). For consecutive samples the detector computes six channels:
 
-FFmpeg selects the source-presentation-time evidence grid and downsizes those
-frames before piping them to Python. Source presentation timestamps, rather
-than average-FPS arithmetic, preserve correct boundaries for variable-frame-
-rate material without moving every decoded full-resolution frame through
-OpenCV.
-On the retained 2,543-second real regression lecture, the sampler reproduced
-all 70 prior transition bursts in 117.1 seconds (real-time factor 0.046),
-versus about 51 minutes for the full-resolution Python decode path. Only two
-selected peaks moved, each by one 0.48-second sample within the same transition
-burst.
+| Channel | Definition | Floor |
+|---|---|---|
+| SSIM loss | 1 − mean SSIM, 7×7 Gaussian window, σ = 1.5 | 0.085 |
+| histogram | Bhattacharyya distance of 24×16 H–S histograms | 0.10 |
+| edge change | changed / union pixels of dilated Canny(60, 180) edges | 0.22 |
+| perceptual hash | fraction of differing bits of the 8×8 DCT hash of a 32×32 area-resized frame | 0.075 |
+| coverage | fraction of 8×6 tiles whose mean absolute grey difference is at least 0.045 | 0.14 |
+| luminance | mean absolute grey difference | 0.035 |
 
-Speech pauses and audio are not used as transition evidence. They correlate
-too weakly with slide changes and can fail completely in silent or edited
-material. Transcript timestamps remain useful after visual segmentation.
+Each channel c gets the per-video threshold
+
+    T_c = max(floor_c, median_c + 6 · 1.4826 · MAD_c),
+
+without an upper-percentile term, so the transitions of a transition-rich
+clip do not raise their own threshold. With r_c = min(x_c / T_c, 3) the score
+is
+
+    S = 0.28 r_ssim + 0.20 r_hist + 0.18 r_edge + 0.18 r_hash + 0.12 r_cov + 0.04 r_lum.
+
+A sample is a candidate when S ≥ 1 + b, where b = clip(8 (threshold − 0.025),
+−0.18, 0.30), and both of the following hold:
+
+- global support: r_cov ≥ 1, r_hist ≥ 1, or all three structural channels
+  (SSIM, edge, hash) at or above 1. The last case covers sparse pages in
+  screen-share margins, which change few tiles.
+- structural support: two structural channels at or above 1, or one with
+  S ≥ 1.25 + b.
+
+Candidates closer than `--min-scene-len` merge into one transition at their
+highest score. A last transition is kept only if the recording continues for
+at least `--min-scene-len` − Δt after it, which rejects end-of-recording
+fades and flashes. Localized presenter motion and brightness-only flashes fail
+the support rules. Audio and speech pauses are not used: they correlate weakly
+with slide changes and fail on silent or edited material.
+
+`transition_detection.json` stores the transitions, Δt, all thresholds and
+every sample's channels, score and candidate flag.
+
+## Implementation
+
+The image operations in `internal/vision` follow the OpenCV 4 routines the
+thresholds were calibrated with: 14-bit fixed-point grey conversion, the
+integer 8-bit HSV conversion, OpenCV's area-resize weights, Canny with a 3×3
+Sobel aperture, L1 gradient and its non-maximum suppression, and the
+orthonormal DCT. `internal/vision/vision_test.go` checks them against values
+computed with OpenCV 4.14.
+
+On the same decoded frames the Go detector reproduces the OpenCV-based
+detector exactly in edge change, hash and coverage, to 1e-8 in histogram and
+luminance, and to 2e-4 in SSIM loss. The SSIM difference is float32 error on
+the OpenCV side: on the pair with the largest difference, OpenCV gives
+0.104724 and Go 0.104893, while a float64 evaluation gives 0.104894.
 
 ## Instructional-state filtering
 
-Visual change detection intentionally reports every supported state change; a
-desktop, file browser, recording control, or operating-system dialog can
-therefore be a genuine detected state without being a lecture slide. During
-the existing multimodal description pass, Slidegeist classifies each extracted
-state as `SLIDE` or `NON-SLIDE`. Rejected states are removed from the deck,
-their time span is merged into the neighboring instructional interval, and
-their classification plus image hash is retained in
-`transition_detection.json`. The raw detector boundaries remain under
-`raw_timestamps`, so this semantic filtering is reversible and auditable.
-An absent or contradictory frame-type answer, or a `SLIDE` response missing
-any required reconstruction section, is a resumable failure, never an implicit
-acceptance. The rejection plan is written atomically before images are
-reversibly renamed; a restart verifies hashes and completes any interrupted
-rename set before re-exporting the deck metadata.
+Every supported visual change is a state, including a desktop, file chooser or
+recording control. The multimodal description pass classifies each extracted
+state as `SLIDE` or `NON-SLIDE`. A rejected state is removed from the deck,
+its time joins the preceding accepted state (the following one at the start), and its classification and image
+hash are stored under `rejected_states`; the detector's boundaries remain under
+`raw_timestamps`. The image is renamed with a `.non-slide` suffix, so the
+filter is reversible. A missing or contradictory frame type, or a `SLIDE`
+answer without all five reconstruction sections, is a resumable failure and
+never an implicit acceptance. The rejection plan is written before any rename;
+a restart verifies the hashes and completes an interrupted rename set.
 
-This second stage uses visual content rather than cadence or an expected slide
-count. Handwritten pages and whiteboards explicitly count as instructional;
-desktops, file choosers, menus, loading screens, recording controls, and pages
-substantially obscured by operating-system UI do not.
+## Tests
 
-## Reproducible acceptance oracle
-
-`tests/test_transition_detector.py` generates videos with known, irregular
-transition times, a moving presenter-like occluder, and a full-frame
-luminance flash. It also includes a strong terminal visual change without a
-stable hold, which must not create an extra slide. A separate sparse VFR
-fixture has known presentation-time changes. Tests require every oracle
-transition within the stated tolerance and no false positive at either flash.
-This is independent behavioral ground truth, not a check that repository state
-matches the patch.
-
-Run the benchmark:
-
-```bash
-python scripts/benchmark_transitions.py --json benchmark.json
-```
-
-It reports precision, recall, F1, elapsed time, and real-time factor. Real
-lecture distributions still differ from the synthetic oracle, so production
-runs retain `transition_detection.json` with raw feature evidence and chosen
-thresholds for audit and retuning.
+`internal/detect/detect_test.go` writes synthetic recordings with known,
+irregular transition times (`internal/synth`): a moving presenter-like
+occluder, a full-frame brightness flash, a rapid pair after a long hold, dense
+transitions, an end-of-recording fade, sparse pages in black margins and a
+variable-frame-rate file. Every oracle transition must be found within one
+sample plus the source frame period, and no flash or fade may create one.
