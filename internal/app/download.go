@@ -21,7 +21,7 @@ func IsURL(input string) bool {
 		strings.HasPrefix(input, "www.")) && len(input) > 7
 }
 
-var opencastEvent = regexp.MustCompile(`https?://([\w.-]+)/(?:play|portal/watch|paella/ui/watch\.html\?id=)/?([0-9a-fA-F-]{36})`)
+var opencastEvent = regexp.MustCompile(`https?://([\w.:-]+)/(?:play|portal/watch|paella/ui/watch\.html\?id=)/?([0-9a-fA-F-]{36})`)
 var tugrazPortal = regexp.MustCompile(`^https?://tube\.tugraz\.at/portal/watch/([0-9a-fA-F-]+)`)
 
 // translateURL maps the TU Graz portal URL to the player URL yt-dlp knows.
@@ -119,25 +119,31 @@ func collectTracks(node any, out *[]map[string]any) {
 	}
 }
 
+var opencastHTTP = &http.Client{Timeout: 60 * time.Second}
+
 // resolveOpencast finds a downloadable track. The external API reports
 // "media: []" for some older events whose MP4 tracks the search API still
 // lists, so both are asked. A progressive MP4 beats HLS, which is paced by
-// the stream.
-func resolveOpencast(url string) (media, cookie string) {
+// the stream. A refused request is reported, because the yt-dlp fallback
+// then fails with an unrelated 404 on the player page.
+func resolveOpencast(url string) (media, cookie string, err error) {
 	m := opencastEvent.FindStringSubmatch(url)
 	if m == nil {
-		return "", ""
+		return "", "", nil
 	}
 	host, id := m[1], m[2]
 	cookie = opencastCookie(host)
-	c := &http.Client{Timeout: 60 * time.Second}
 	var candidates []map[string]any
+	var refused []string
 	for _, endpoint := range []string{"api/events/" + id + "/publications", "search/episode.json?id=" + id} {
 		req, _ := http.NewRequest(http.MethodGet, "https://"+host+"/"+endpoint, nil)
 		if cookie != "" {
 			req.Header.Set("Cookie", cookie)
 		}
-		if resp, err := c.Do(req); err == nil {
+		if resp, err := opencastHTTP.Do(req); err == nil {
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				refused = append(refused, fmt.Sprintf("%s: HTTP %d", strings.SplitN(endpoint, "?", 2)[0], resp.StatusCode))
+			}
 			var payload any
 			if resp.StatusCode < 400 && json.NewDecoder(resp.Body).Decode(&payload) == nil {
 				collectTracks(payload, &candidates)
@@ -163,23 +169,27 @@ func resolveOpencast(url string) (media, cookie string) {
 		}
 		if best != "" {
 			slog.Info(fmt.Sprintf("Resolved Opencast event %s to a progressive MP4", id[:8]))
-			return best, cookie
+			return best, cookie, nil
 		}
 	}
 	for _, t := range candidates {
 		if u := t["url"].(string); strings.Contains(u, ".m3u8") {
 			slog.Info(fmt.Sprintf("Opencast event %s has no progressive MP4; falling back to HLS", id[:8]))
-			return u, cookie
+			return u, cookie, nil
 		}
 	}
-	return "", ""
+	if len(refused) > 0 {
+		return "", "", fmt.Errorf("Opencast refused event %s (%s); the session cookie is missing or expired, refresh it or set SLIDEGEIST_OPENCAST_SESSION",
+			id, strings.Join(refused, ", "))
+	}
+	return "", "", nil
 }
 
 // downloadOpencast copies the streams at network speed, without re-encoding.
 func downloadOpencast(url, dir string) (string, error) {
-	mediaURL, cookie := resolveOpencast(url)
+	mediaURL, cookie, err := resolveOpencast(url)
 	if mediaURL == "" {
-		return "", nil
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
@@ -209,9 +219,9 @@ func Download(url, dir, browser string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	path, err := downloadOpencast(url, dir)
-	if err != nil {
-		slog.Warn(fmt.Sprintf("Opencast direct download failed (%v); falling back to yt-dlp", err))
+	path, opencastErr := downloadOpencast(url, dir)
+	if opencastErr != nil {
+		slog.Warn(fmt.Sprintf("Opencast direct download failed (%v); falling back to yt-dlp", opencastErr))
 	} else if path != "" {
 		return path, nil
 	}
@@ -229,7 +239,7 @@ func Download(url, dir, browser string) (string, error) {
 	out, err := ytdlp(browser, "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
 		"--merge-output-format", "mp4", "-o", template, "--print", "after_move:filepath", "--no-simulate", target)
 	if err != nil {
-		return "", fmt.Errorf("video download failed: %w", err)
+		return "", fmt.Errorf("video download failed: %w", errors.Join(opencastErr, err))
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	path = strings.TrimSpace(lines[len(lines)-1])
