@@ -1,469 +1,162 @@
 ![slidegeist_logo](https://github.com/user-attachments/assets/97a1e482-d90c-41a0-a27c-a503043accad)
 
-## Features
-
-- **Transition detection** using an adaptive visual-evidence ensemble without slide-cadence assumptions
-- **Automatic slide extraction** with simple numbered filenames (slide_001, slide_002, ...)
-- **Instructional-state filtering** that excludes desktop/navigation/recording UI with auditable hashes
-- **Audio transcription** through a running OpenAI-compatible Whisper service
-- **Markdown export** - single `slides.md` file (LLM-friendly) or split mode with separate files
-- **OCR** with Tesseract
-- **Multimodal AI descriptions** through a running OpenAI-compatible `llama.cpp` service
-
-## Requirements
-
-- **Python ≥ 3.10**
-- **FFmpeg** (must be installed separately and available in PATH)
-- **Whisper server** speaking the OpenAI `/v1/audio/transcriptions` API on `127.0.0.1:8427`
-  (e.g. `whisper.cpp`'s `whisper-server`, faster-whisper-server, LocalAI, Vox-Box)
-- **llama.cpp** running a multimodal chat-completion API on `127.0.0.1:8081`
-
-### Installing FFmpeg
-
-**macOS:**
-```bash
-brew install ffmpeg
-```
-
-**Ubuntu/Debian:**
-```bash
-sudo apt-get install ffmpeg
-```
-
-**Windows:**
-Download from [ffmpeg.org](https://ffmpeg.org/download.html) or use:
-```bash
-winget install ffmpeg
-```
+Slidegeist turns a lecture recording into a Markdown deck: one image per
+slide state, the transcript spoken while it was shown, OCR text, and a
+description precise enough to reconstruct the slide. It is a single Go binary
+without library dependencies. It calls `ffmpeg`/`ffprobe` and, if installed,
+`tesseract` and `yt-dlp`, and talks to one speech-to-text and one multimodal
+chat service over HTTP.
 
 ## Installation
 
 ```bash
-pip install slidegeist
+go install github.com/krystophny/slidegeist/cmd/slidegeist@latest
 ```
 
-### Developer Setup
+or, in a checkout, `go build -o slidegeist ./cmd/slidegeist`. Go 1.26 or later.
 
-```bash
-git clone git@github.com:itpplasma/slidegeist.git
-cd slidegeist
-pip install -e ".[dev]"
-```
+| Program | Needed for |
+|---|---|
+| `ffmpeg`, `ffprobe` (6.1 or later) | always |
+| `tesseract` with `eng` and `deu` data | OCR; skipped when absent |
+| `yt-dlp` | downloads from sites other than Opencast |
 
-## Quick Start
-
-Process a lecture video to extract slides and transcript:
-
-```bash
-slidegeist lecture.mp4 --out output/
-```
-
-This creates:
-```
-output/
-├── slides.md                        # Combined file with table of contents and all slides
-└── slides/
-    ├── slide_001.jpg                # Slide images (1-based numbering)
-    ├── slide_002.jpg
-    └── slide_003.jpg
-```
-
-For separate slide files (useful for navigation in some tools), use `--split`:
-```bash
-slidegeist lecture.mp4 --split
-```
-
-This creates:
-```
-output/
-├── index.md                         # Overview with links to all slides
-├── slide_001.md                     # Slide 1 with transcript and OCR
-├── slide_002.md                     # Slide 2 with transcript and OCR
-├── slide_003.md                     # Slide 3 with transcript and OCR
-└── slides/
-    ├── slide_001.jpg                # Slide images
-    ├── slide_002.jpg
-    └── slide_003.jpg
-```
+| Service | Default | Purpose |
+|---|---|---|
+| OpenAI-compatible multimodal chat (llama.cpp) | `http://127.0.0.1:8081` | slide classification and description |
+| OpenAI-compatible transcription (whisper.cpp `whisper-server`) | `http://127.0.0.1:8427` | transcript |
+| Mistral Voxtral, OpenRouter | opt-in with `--cloud` | remote transcript and descriptions |
 
 ## Usage
 
-### Full Processing
-
 ```bash
-# Basic usage (uses the configured remote services)
-slidegeist video.mp4
-
-# Specify output directory
-slidegeist video.mp4 --out my-output/
-
-# Use smaller/faster model
-slidegeist video.mp4 --model base
-
-# Adjust transition sensitivity (0.0-1.0, default 0.025).
-# This only biases evidence sensitivity; it never targets a slide count.
-slidegeist video.mp4 --scene-threshold 0.015
-
-# Explicit process command (same as default)
-slidegeist process video.mp4
+slidegeist lecture.mp4                         # everything local
+slidegeist lecture.mp4 --out result/           # choose the output directory
+slidegeist lecture.mp4 --cloud                 # Voxtral audio, OpenRouter descriptions
+slidegeist slides lecture.mp4                  # no transcription
+slidegeist https://tube.tugraz.at/portal/watch/<event-id>
 ```
 
-### Individual Operations
+`slidegeist --help` lists every option. Each stage leaves a checkpoint, so
+running the same command again resumes an interrupted run; `--retry-failed`
+retries a stage that failed and `--force-redo-ai` regenerates every
+description.
 
-```bash
-# Extract only slides (no transcription)
-slidegeist slides video.mp4
-```
-
-## CLI Options
+Output:
 
 ```
-slidegeist <video> [options]
-slidegeist {process,slides} <video> [options]
-
-Options:
-  --out DIR              Output directory (default: video filename)
-  --split               Create separate markdown files (index.md + slide_NNN.md)
-                        instead of single slides.md (default: combined file)
-  --scene-threshold NUM  Transition sensitivity bias 0.0-1.0 (default: 0.025).
-                         Lower is more sensitive; slide count is never targeted.
-  --model NAME          Whisper model: tiny, base, small, medium, large, large-v2,
-                        large-v3, large-v3-turbo
-                        (default: large-v3-turbo)
-  --format FMT          Image format: jpg or png (default: jpg)
-  -v, --verbose         Enable verbose logging
+result/
+├── slides.md                  # deck: time range, image, transcript, OCR, description per slide
+├── slides/slide_001.jpg ...   # retained slide states; rejected ones end in .non-slide
+├── transcript.json            # timed segments (schema slidegeist-transcript-v2)
+└── transition_detection.json  # detector evidence, thresholds and the classification filter
 ```
 
-## Output Format
+`--split` writes `index.md` and one `slide_NNN.md` with YAML front matter per
+slide instead of `slides.md`.
 
-### Default: Combined slides.md (Recommended)
+## Pipeline
 
-By default, Slidegeist creates a single `slides.md` file containing:
-- Video metadata (source, duration, model used)
-- Table of contents with clickable links to each slide
-- All slides with images, transcripts, and OCR content
+1. **Transition detection** samples the video every 0.5 s and fuses six
+   evidence channels with per-video robust thresholds. It never targets a slide
+   count or assumes a cadence ([docs/transition-detection.md](docs/transition-detection.md)).
+2. **Slide extraction** takes each state's frame at 80 % of its duration.
+3. **Transcription** sends the audio to the transcription service.
+4. **OCR** runs Tesseract on every frame.
+5. **Description** asks the multimodal model to classify each frame as `SLIDE`
+   or `NON-SLIDE` and to describe slides in five sections. Non-slide states
+   (desktop, dialogs, recording controls) are removed reversibly and their
+   time joins the neighbouring slide.
 
-**Benefits:**
-- Single file is easy to process with LLMs
-- No navigation between files needed
-- Smaller overall output size
+## Transcription
 
-Example structure:
-```markdown
-# Lecture Slides
+The local Whisper server is the default. Long audio is sent in 2-minute
+chunks whose offsets are measured from the PCM sample count. Voxtral
+(`--transcriber voxtral` or `--cloud`) receives 16 kbit/s Opus in requests of
+at most 20 minutes and returns speaker labels, renumbered `SPEAKER_00`,
+`SPEAKER_01`, ... by first appearance. `--no-diarize` asks it for word timing
+instead. Voxtral cannot return word timing and speaker labels together.
 
-**Video:** lecture.mp4
-**Duration:** 45:30
-**Transcription Model:** large-v3
-
-## Table of Contents
-
-- [Slide 1](#slide_001) • 00:00-05:15
-- [Slide 2](#slide_002) • 05:15-12:30
-...
-
----
-
-## Slide 1
-
-**Time:** 00:00 - 05:15
-
-![Slide](slides/slide_001.jpg)
-
-**Slide Content:**
-Introduction to Quantum Mechanics
-
-**Transcript:**
-Today we discuss quantum mechanics and its implications...
-
----
-
-## Slide 2
-...
-```
-
-### Split Mode (--split flag)
-
-With `--split`, creates separate files for each slide (useful for some viewers/tools):
-- **Index**: `index.md` - Overview with links to individual slide files
-- **Slide markdown**: `slide_001.md`, `slide_002.md`, ... - Per-slide files with YAML front matter
-- **Slide images**: `slides/slide_001.jpg`, `slides/slide_002.jpg`, ...
-
-Each split slide file contains:
-```markdown
----
-id: slide_001
-index: 1
-time_start: 0.0
-time_end: 315.0
-image: slides/slide_001.jpg
----
-
-# Slide 1
-
-[![Slide Image](slides/slide_001.jpg)](slides/slide_001.jpg)
-
-## Transcript
-
-Today we discuss quantum mechanics...
-
-## Slide Content
-
-Introduction to Quantum Mechanics
-
-**Visual Elements:** diagram, formula
-```
-
-## How It Works
-
-1. **Transition detection**: Fuses structural similarity, perceptual hash, HSV histogram, edge change, and spatial coverage
-   - Establishes robust median/MAD baselines for each video
-   - Requires complementary evidence to reject presenter motion and brightness flashes
-   - Uses timing only to merge duplicate peaks from the same transition
-   - Writes `transition_detection.json` with auditable scores and thresholds
-2. **Slide Extraction**: Extracts frames at 80% through each segment into `slides/` directory with simple `slide_XXX.jpg` names
-3. **Transcription**: Extracts audio with FFmpeg and submits it, in 2-minute chunks, to the running OpenAI-compatible Whisper HTTP API
-4. **OCR**: Uses Tesseract OCR on extracted slide images
-5. **AI descriptions**: Sends the slide image plus OCR and transcript context to the configured multimodal server
-6. **Export**: Generates Markdown files with YAML front matter, linking slides to their transcripts and OCR content
-
-Combined and split exports both checkpoint AI descriptions atomically and
-resume without regenerating valid classified frames. A required stage that
-remains failed exits nonzero; use `--retry-failed` after restoring its service.
-
-## Performance
-
-**Model Recommendations:**
-- `large-v3-turbo`: Fast remote transcription when your Whisper server exposes it
-- `large-v3`: Best accuracy (default) - recommended for production
-- `medium`: Good balance - 2x faster, slightly lower accuracy
-- `base`: Quick testing - 5x faster, noticeably lower accuracy
-- `tiny`: Very fast - 10x faster, lowest accuracy
-
-## Troubleshooting
-
-### Remote Services
-
-```bash
-# Verify llama.cpp
-curl http://127.0.0.1:8081/health
-
-# Verify the Whisper server
-curl -I http://127.0.0.1:8427/v1/audio/transcriptions
-```
-
-Set `SLIDEGEIST_LLAMACPP_URL` or `SLIDEGEIST_WHISPER_URL` if the services listen on different addresses.
-Set `SLIDEGEIST_LLAMACPP_API_KEY` when the multimodal endpoint is an
-OpenAI-compatible gateway that requires a bearer key.
-Set `SLIDEGEIST_LLAMACPP_MODEL` when the endpoint exposes more than one model.
-`SLIDEGEIST_LLAMACPP_MAX_IMAGE_DIMENSION` controls the longest edge of the
-multimodal request image (default: 1024). This reduces service latency without
-changing the full-resolution extracted slide stored on disk.
-`SLIDEGEIST_LLAMACPP_MAX_TOKENS` controls the reconstruction response ceiling
-(default: 1024; minimum: 256). Formula-heavy slides may need the default.
-
-For example:
-
-```bash
-export SLIDEGEIST_LLAMACPP_URL=http://model-host:8080
-export SLIDEGEIST_LLAMACPP_MODEL=qwen27b
-export SLIDEGEIST_LLAMACPP_MAX_IMAGE_DIMENSION=1024
-export SLIDEGEIST_LLAMACPP_MAX_TOKENS=1024
-export SLIDEGEIST_WHISPER_URL=http://127.0.0.1:8427
-```
-
-## Transcription providers
-
-Two backends. **The local Whisper server is the default**; Voxtral (Mistral) is
-opt-in with `--transcriber voxtral`.
-
-```bash
-slidegeist lecture.mp4                    # local Whisper + local descriptions
-slidegeist lecture.mp4 --cloud            # Voxtral audio + Gemma 4 descriptions
-slidegeist lecture.mp4 --diarize local    # force DiariZen for speaker labels
-slidegeist lecture.mp4 --no-diarize       # no speaker labels (= --diarize off)
-```
-
-Single-lecturer material gains nothing from speaker labels, so batch drivers
-can switch diarization off for a whole run without touching every call site:
-
-```bash
-export SLIDEGEIST_DIARIZE=off
-```
-
-There is deliberately **no automatic fallback** between providers: a missing
-`MISTRAL_API_KEY` is an error telling you to drop `--cloud`, never a silent switch that would
-upload audio meant to stay local (or bill for a run expected to be free). Both
-preconditions are checked before any download starts.
+There is no automatic fallback between providers: a missing API key stops the
+run before any download, so audio meant to stay local is never uploaded.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `MISTRAL_API_KEY` | – | Voxtral auth (vendor-standard name) |
-| `SLIDEGEIST_MISTRAL_API_KEY` | – | Override, checked first |
-| `SLIDEGEIST_MISTRAL_URL` | `https://api.mistral.ai` | Proxy/gateway override |
-| `SLIDEGEIST_VOXTRAL_MODEL` | `voxtral-mini-latest` | Model id |
-| `SLIDEGEIST_VOXTRAL_MAX_CHUNK_S` | `1200` | Split threshold for long audio |
-| `SLIDEGEIST_VOXTRAL_BUSY_WAIT` | `1800` | Total seconds per request to wait while Mistral answers 429/503 (out of capacity), in waits of 2-120 s, before the error retries |
-| `SLIDEGEIST_TRANSCRIBER` | `whisper` | Default backend |
-| `SLIDEGEIST_DIARIZE` | `auto` | Default diarization mode; `off` disables it everywhere |
-| `SLIDEGEIST_DIARIZEN_PYTHON` | – | Interpreter with DiariZen installed |
-| `SLIDEGEIST_DIARIZEN_MODEL` | `BUT-FIT/diarizen-wavlm-large-s80-md` | Diarization model |
-| `SLIDEGEIST_DIARIZEN_DEVICE` | `auto` | `cpu`, `cuda` or `auto` |
-| `SLIDEGEIST_DIARIZEN_TIMEOUT` | `7200` | Subprocess timeout (seconds) |
+| `SLIDEGEIST_TRANSCRIBER` | `whisper` | default backend |
+| `SLIDEGEIST_WHISPER_URL` | `http://127.0.0.1:8427` | Whisper server |
+| `MISTRAL_API_KEY`, `SLIDEGEIST_MISTRAL_API_KEY` | – | Voxtral key; the second wins |
+| `SLIDEGEIST_MISTRAL_URL` | `https://api.mistral.ai` | gateway override |
+| `SLIDEGEIST_VOXTRAL_MODEL` | `voxtral-mini-latest` | model id |
+| `SLIDEGEIST_VOXTRAL_MAX_CHUNK_S` | `1200` | longest request in seconds |
+| `SLIDEGEIST_VOXTRAL_BUSY_WAIT` | `1800` | seconds per request to wait out HTTP 429/503 before error retries |
+| `SLIDEGEIST_DIARIZE` | `auto` | `off` disables speaker labels for every run |
 
-### Provider trade-off
+Mistral refused 38-minute requests with `429 backend_out_of_capacity` for
+over half an hour on 2026-11-16 while 20-minute requests passed within
+seconds, hence the chunk limit.
 
-Voxtral **cannot return word timing and speaker labels together**: setting
-`diarize=true` forces segment granularity. Speaker labels win. When word-level
-timing matters, stay on the local default, which gets word timing from whisper.cpp and
-speaker turns from DiariZen independently.
+## Slide descriptions
 
-## Slide description providers
-
-Slide descriptions default to the **local llama.cpp server**. Gemma 4 via
-OpenRouter is opt-in with `--describer openrouter`.
-
-```bash
-slidegeist lecture.mp4                          # fully local (default)
-slidegeist lecture.mp4 --cloud                  # Voxtral + Gemma 4 (opt-in)
-```
-
-⚠️ **Do not make Gemma the pipeline default.** Over a full 40-frame lecture it
-classified **36-38 of 40 genuine teaching pages as NON-SLIDE**, because the
-frames are Goodnotes screenshots carrying a macOS menu bar and a screen-sharing
-banner. The frame filter and the description share one call, so that verdict
-*deletes* the frame. Qwen3.6-27B classified all 40 correctly. Gemma is only safe
-behind a separate classification pass.
+The local llama.cpp server is the default. Frames larger than
+`SLIDEGEIST_LLAMACPP_MAX_IMAGE_DIMENSION` are downscaled only in the copy sent
+to the service. An answer that breaks the frame-type contract is retried once
+with the image and the partial answer; the image is kept because a text-only
+retry invents formulas on handwritten pages. The local server has one slot and
+is never sent concurrent requests.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OPENROUTER_API_KEY` | – | Describer auth (vendor-standard name) |
-| `SLIDEGEIST_OPENROUTER_API_KEY` | – | Override, checked first |
-| `SLIDEGEIST_OPENROUTER_URL` | `https://openrouter.ai/api` | Gateway override |
-| `SLIDEGEIST_OPENROUTER_MODEL` | `google/gemma-4-26b-a4b-it` | Vision model id |
-| `SLIDEGEIST_DESCRIBER` | `local` | Default backend |
-| `SLIDEGEIST_LLAMACPP_ATTEMPTS` | `3` | Retries before giving up on the local server |
-| `SLIDEGEIST_LLAMACPP_FALLBACK_MODEL` | – | Non-speculative alias to fall back to |
-| `SLIDEGEIST_LLAMACPP_BUSY_WAIT` | `600` | Total seconds per frame to wait while the gateway answers 429/503; each wait follows `Retry-After` within 1-60 s |
-| `SLIDEGEIST_OPENCAST_SESSION` | `~/.config/helpy/tube_session.json` | Cached Opencast session for authenticated downloads |
+| `SLIDEGEIST_DESCRIBER` | `local` | default backend |
+| `SLIDEGEIST_LLAMACPP_URL` | `http://127.0.0.1:8081` | multimodal server |
+| `SLIDEGEIST_LLAMACPP_API_KEY` | – | bearer key for an authenticated gateway |
+| `SLIDEGEIST_LLAMACPP_MODEL` | first advertised model | model id |
+| `SLIDEGEIST_LLAMACPP_FALLBACK_MODEL` | – | non-speculative alias after repeated failures |
+| `SLIDEGEIST_LLAMACPP_ATTEMPTS` | `3` | attempts before the fallback |
+| `SLIDEGEIST_LLAMACPP_BUSY_WAIT` | `600` | seconds per frame to wait out HTTP 429/503, following `Retry-After` within 1–60 s |
+| `SLIDEGEIST_LLAMACPP_MAX_IMAGE_DIMENSION` | `1024` | longest image edge sent |
+| `SLIDEGEIST_LLAMACPP_MAX_TOKENS` | `1024` | response limit (at least 256) |
+| `OPENROUTER_API_KEY`, `SLIDEGEIST_OPENROUTER_API_KEY` | – | OpenRouter key; the second wins |
+| `SLIDEGEIST_OPENROUTER_URL` | `https://openrouter.ai/api` | gateway override |
+| `SLIDEGEIST_OPENROUTER_MODEL` | `google/gemma-4-26b-a4b-it` | vision model |
+| `SLIDEGEIST_DESCRIBE_CONCURRENCY` | `8` | parallel remote requests |
 
-As with transcription, there is **no automatic fallback**: a missing key is an
-error telling you to drop `--cloud`.
+Measurements behind the defaults, on handwritten physics lectures:
 
-### What the measurements showed
+| Observation | Gemma 4 26B (OpenRouter) | Qwen 3.6 27B (local) |
+|---|---|---|
+| teaching pages of a 40-frame lecture classified `NON-SLIDE` | 36–38 | 0 |
+| tokens to encode a 1024 px slide | about 320 | about 5,770 |
 
-Measured on real handwritten lecture pages rather than chosen from a price table:
+Gemma reads handwritten notation well, but the frames are Goodnotes
+screenshots with a macOS menu bar and a sharing banner, and a `NON-SLIDE`
+verdict removes the frame. Gemma is therefore opt-in. Cheaper models (Ministral
+3B, Mistral Small, Qwen3-VL-8B, Gemini 2.5 Flash-Lite, GPT-5-mini) misread `r₉₀`
+as `Γ₉₀`. On audio, Voxtral turned "Boltzmann" into another word in 5 of 10
+occurrences where local Whisper was right in all 10.
 
-- It encodes a 1024 px slide in **~320 tokens**; Qwen 3.6 needs **~5,770** for the
-  same image, and its reasoning modes consumed 2,500 output tokens without
-  producing a transcription at all.
-- It reads handwritten physics notation correctly. Cheaper tiers (Ministral 3B,
-  Mistral Small, Qwen3-VL-8B, Gemini 2.5 Flash-Lite, GPT-5-mini) misread `r₉₀`
-  as `Γ₉₀` — a silent, physics-substantive error.
-- In an 8-slide A/B judged against the source images, `gemma-4-26b-a4b`
-  beat the dense `gemma-4-31b` 6-2, at roughly half the latency. Most wins were
-  for *not inventing* content that was absent from the page.
+## Downloads
 
-But over a whole lecture it rejected almost every frame as non-instructional,
-which is why it is not the default. Transcription accuracy and frame
-classification are separate abilities, and only the second one is load-bearing
-for a pipeline that deletes what it rejects.
+Opencast URLs (`/play/<id>`, `/portal/watch/<id>`, `/paella/ui/watch.html?id=<id>`)
+are fetched directly with ffmpeg, without re-encoding, from the progressive MP4
+listed by the events or the search API. An SSO session is read from
+`SLIDEGEIST_OPENCAST_SESSION` (default `~/.config/helpy/tube_session.json`,
+`{"cookies": {"<host>": [{"name": ..., "value": ...}]}}`). Other URLs go
+through `yt-dlp`, with `--cookies-from-browser` passed on.
 
-On audio, Voxtral corrupted the lecture's central proper noun - "Boltzmann"
-became "Ortsmann" or "Bortzman" in 5 of 10 occurrences - where local whisper got
-all 10 right. Voxtral remains better on ordinary speech and is the only option
-with built-in diarization, so it stays available; it is not the default.
-
-### Speaker diarization
-
-Local diarization uses [DiariZen](https://github.com/BUTSpeechFIT/DiariZen) in a
-**separate interpreter**, for two reasons: torch has no wheels for Python 3.14,
-and DiariZen's pretrained weights are CC BY-NC 4.0 (non-commercial), so they
-must not become a dependency of this MIT-licensed package. Slidegeist only ever
-shells out to an interpreter you configure.
-
-```bash
-python3.11 -m venv ~/.venvs/diarizen311
-git clone --recurse-submodules https://github.com/BUTSpeechFIT/DiariZen
-# follow DiariZen's install instructions inside that venv, then:
-export SLIDEGEIST_DIARIZEN_PYTHON=~/.venvs/diarizen311/bin/python
-```
-
-Diarization answers *when each voice speaks*, not *who they are*: labels are
-`SPEAKER_00`, `SPEAKER_01`, … and are local to one recording.
-
-**A CUDA OOM is an error, not a reason to go slow.** DiariZen does not fall back
-to CPU on its own: on a machine with enough VRAM an OOM means something is
-misconfigured (an oversized llama.cpp context, a stale model still resident),
-and silently dropping to CPU turns a two-minute job into an hour while hiding
-the cause. Set `SLIDEGEIST_DIARIZEN_DEVICE=cpu` if you deliberately want the
-slow path.
-
-## Downloading from Opencast / TU Graz TUbe
-
-`slidegeist https://tube.tugraz.at/play/<uuid>` downloads directly, before
-yt-dlp is consulted, because Opencast's two APIs disagree: the external API
-(`/api/events/<id>/publications`) reports an empty media list for a number of
-older events while the search API (`/search/episode.json?id=<id>`) still lists
-concrete MP4 tracks for exactly those events. Slidegeist tries the external API
-first, falls back to the search API, and only then to HLS.
-
-Downloads are **stream copies at network speed** — ffmpeg is invoked without
-`-re`, so nothing is paced to real time; an HLS source is pulled
-segment-by-segment as fast as the server serves it.
-
-Authenticated instances are supported by reusing a cached session
-(`SLIDEGEIST_OPENCAST_SESSION`); no login is re-implemented.
-
-### Speculative decoding (MTP) safety net
-
-MTP builds are faster and worth using, but can abort mid-request on dense image
-prompts. Rather than avoiding them, slidegeist retries
-(`SLIDEGEIST_LLAMACPP_ATTEMPTS`, default 3) and, if a frame still fails, drops
-to `SLIDEGEIST_LLAMACPP_FALLBACK_MODEL` for that frame alone. Combined with the
-per-slide incremental save, a wobble costs one retry rather than the run.
-
-## Limitations
-
-- Transition detection can still miss very small incremental builds or mistake a full-screen animation for a slide. Inspect `transition_detection.json` and extracted frames.
-
-See [the transition-detection design and oracle benchmark](docs/transition-detection.md).
- - `--scene-threshold` is still bounded between 0.0 and 1.0. Values outside this range will be rejected by the CLI validator.
- - Speaker diarization identifies *how many* voices and *when* they speak, not
-   *who* they are. Labels are local to one recording; recognising the same
-   person across recordings would need a separate enrollment step.
- - Voxtral cannot return word timing together with speaker labels; use
-   the local default when word-level timing matters.
-- No automatic slide deduplication
+Use Slidegeist only for recordings you have the right to download and process.
 
 ## Development
 
 ```bash
-# Install with dev dependencies
-pip install -e ".[dev]"
-
-# Run tests
-pytest
-
-# Run linter
-ruff check slidegeist/
-
-# Run type checker
-mypy slidegeist/
+go vet ./...
+go test ./...      # synthetic-video tests need ffmpeg
 ```
 
-## Legal Notice
-
-Slidegeist is provided for educational and research purposes only.
-Users must ensure they have the legal right to access, download, or process any video files they use with this tool.
-The author does not endorse or facilitate copyright infringement or violation of platform terms of service.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT License - Copyright (c) 2025 Christopher Albert
-
-See [LICENSE](LICENSE) for details.
-
-## Contributing
-
-Contributions welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+MIT, see [LICENSE](LICENSE). The image routines in `internal/vision` are
+adapted from OpenCV under the Apache License 2.0
+([thirdparty/LICENSE.opencv](thirdparty/LICENSE.opencv)). Release binaries
+contain the Go runtime under Go's BSD licence, shipped as `LICENSE.go`.

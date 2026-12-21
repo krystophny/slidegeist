@@ -10,48 +10,23 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write
-
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: '3.12'
-
-      - name: Extract version from tag
-        id: get_version
+          go-version-file: go.mod
+      - name: Build
         run: |
-          TAG=${GITHUB_REF#refs/tags/v}
-          echo "version=${TAG}" >> $GITHUB_OUTPUT
-          echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-
-      - name: Update pyproject.toml version
-        run: |
-          sed -i 's/^version = .*/version = "${{ steps.get_version.outputs.version }}"/' pyproject.toml
-
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install build twine
-
-      - name: Build package
-        run: python -m build
-
-      - name: Verify package
-        run: twine check dist/*
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+          mkdir dist
+          cp LICENSE dist/LICENSE
+          cp thirdparty/LICENSE.opencv dist/LICENSE.opencv
+          cp "$(go env GOROOT)/LICENSE" dist/LICENSE.go
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            os=${target%/*}; arch=${target#*/}; ext=""
+            [ "$os" = windows ] && ext=.exe
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w" \
+              -o "dist/slidegeist-${GITHUB_REF_NAME}-${os}-${arch}${ext}" ./cmd/slidegeist
+          done
+      - uses: softprops/action-gh-release@v2
         with:
-          name: Release ${{ steps.get_version.outputs.tag }}
-          draft: false
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/*.whl
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+          files: dist/*
